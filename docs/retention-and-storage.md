@@ -203,7 +203,8 @@ curl -s --cacert certs/ca/ca.crt -u elastic:$ELASTIC_PASSWORD \
 By default every index lives on the server's own disk. If that disk is small
 and fast, and you have a large NAS volume, TLSOC can keep the recent days
 locally and move everything older to the NAS, automatically, while it all stays
-searchable in Kibana under the same `fosstlsoc-logs-*` pattern.
+searchable in Kibana under the same `fosstlsoc-logs-*` pattern. The full design,
+set-up commands and test record are in [NAS cold tier](nas-cold-tier.md).
 
 ```
 day 0                 day 7                                   day 180
