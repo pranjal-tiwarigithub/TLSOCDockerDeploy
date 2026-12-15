@@ -180,7 +180,9 @@ class Collector:
                 fs = n.get("fs", {}).get("total", {})
                 tot, free = fs.get("total_in_bytes"), fs.get("free_in_bytes")
                 if tot:
-                    disk_used_pct = round(100.0 * (tot - free) / tot, 1)
+                    # several nodes (NAS / cold tier): report the fullest disk
+                    disk_used_pct = max(disk_used_pct or 0.0,
+                                        round(100.0 * (tot - free) / tot, 1))
                 idx = n.get("indices", {})
                 docs_total += idx.get("docs", {}).get("count", 0)
                 store_bytes += idx.get("store", {}).get("size_in_bytes", 0)

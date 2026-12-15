@@ -34,6 +34,52 @@ def fmt_gb(b):
     return f"{b / GB:,.1f} GB"
 
 
+def two_tier_report(es, cfg, alloc, per_source, window):
+    """Cold tier enabled: the local disk holds COLD_AFTER_DAYS (+1 in transit),
+    the NAS holds the rest of the retention. Check each against its own disk."""
+    roles = {n.get("name"): n.get("node.role", "")
+             for n in es.get("/_cat/nodes?format=json&h=name,node.role") or []}
+    cold = [a for a in alloc if "c" in roles.get(a.get("node"), "") and
+            "h" not in roles.get(a.get("node"), "")]
+    hot = [a for a in alloc if a not in cold]
+    if not cold or not hot:
+        print("Cold tier is configured but no separate cold node is running "
+              "(docker ps: elasticsearch-cold).")
+        return 1
+
+    print(f"Average over {len(window)} full day(s): {window[0]} .. {window[-1]}\n")
+    print(f"{'source':<22}{'GB/day':>10}{'keep (d)':>10}{'local disk':>14}{'NAS':>14}")
+    need_hot = need_cold = total_daily = 0.0
+    for src, days in sorted(per_source.items(), key=lambda kv: -sum(kv[1].get(d, 0) for d in window)):
+        avg = sum(days.get(d, 0) for d in window) / len(window)
+        keep = cfg["hv_retention"] if src in cfg["hv_sources"] else cfg["retention"]
+        local_days = min(keep, cfg["cold_after"] + 1)
+        h, c = avg * local_days, avg * max(keep - cfg["cold_after"], 0)
+        need_hot += h
+        need_cold += c
+        total_daily += avg
+        print(f"{src:<22}{avg / GB:>10,.1f}{keep:>10}{fmt_gb(h):>14}{fmt_gb(c):>14}")
+    print(f"{'TOTAL':<22}{total_daily / GB:>10,.1f}{'':>10}{fmt_gb(need_hot):>14}{fmt_gb(need_cold):>14}")
+
+    ok = True
+    for label, nodes, need in (("Local disk (hot)", hot, need_hot), ("NAS (cold)", cold, need_cold)):
+        total = sum(int(a["disk.total"]) for a in nodes)
+        other = sum(int(a["disk.used"]) - int(a["disk.indices"] or 0) for a in nodes)
+        budget = total * TARGET_DISK_SHARE - other
+        fits = need <= budget
+        ok = ok and fits
+        print(f"\n{label}: {fmt_gb(total)} total, {fmt_gb(other)} used by other things; "
+              f"budget at {int(TARGET_DISK_SHARE * 100)}%: {fmt_gb(budget)}; "
+              f"needed: {fmt_gb(need)}  ->  {'OK' if fits else 'NOT OK'}")
+        if not fits and total_daily > 0:
+            print(f"  holds about {int(budget / total_daily)} days of all sources at today's volume")
+    if not ok:
+        print("\nOptions: lower COLD_AFTER_DAYS (local disk too small), grow the NAS "
+              "volume or lower LOG_RETENTION_DAYS / use HIGH_VOLUME_SOURCES (NAS too "
+              "small), then run ./elasticsearch/setup_storage.py")
+    return 0 if ok else 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--env-file", default=os.environ.get(
@@ -67,10 +113,13 @@ def main():
         return 1
 
     alloc = es.get("/_cat/allocation?format=json&bytes=b")
-    node = next((a for a in alloc if a.get("disk.total")), None) if isinstance(alloc, list) else None
-    if not node:
+    alloc = [a for a in alloc if a.get("disk.total")] if isinstance(alloc, list) else []
+    if not alloc:
         print("Could not read disk usage from Elasticsearch.")
         return 1
+    if cfg["cold_after"] and len(alloc) > 1:
+        return two_tier_report(es, cfg, alloc, per_source, window)
+    node = alloc[0]
     disk_total, disk_avail = int(node["disk.total"]), int(node["disk.avail"])
     disk_used_other = int(node["disk.used"]) - int(node["disk.indices"] or 0)
     current_logs = sum(sum(days.values()) for days in per_source.values())

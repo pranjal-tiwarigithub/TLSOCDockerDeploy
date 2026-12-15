@@ -1,0 +1,81 @@
+# Optional NAS / cold tier: a second Elasticsearch node whose data lives on a
+# mounted NAS directory. Recent indices stay on the local disk (node
+# "elasticsearch"); ILM moves each index here once it is COLD_AFTER_DAYS old.
+# Searches cover both nodes transparently.
+#
+# Enabled by install.sh when COLD_DATA_DIR is set in .env (it adds this file to
+# COMPOSE_FILE, so every plain `docker compose ...` command includes it).
+# Guide: docs/retention-and-storage.md#older-logs-on-a-nas-cold-tier
+
+x-logging: &cold-logging
+  driver: json-file
+  options:
+    max-size: "200m"
+    max-file: "3"
+
+x-transport-tls: &transport-volume ./certs/es-transport:/usr/share/elasticsearch/config/transport:ro
+
+services:
+
+  # The existing node: becomes the master + hot node of a two-node cluster.
+  elasticsearch:
+    environment:
+      - node.name=elasticsearch
+      - node.roles=master,data_hot,data_content,ingest,transform,remote_cluster_client
+      # Replaces single-node mode, which refuses to let another node join.
+      - discovery.type=multi-node
+      # Only used the very first time a brand-new cluster starts; ignored after.
+      - cluster.initial_master_nodes=elasticsearch
+      # Node-to-node traffic must be TLS once the cluster has more than one node.
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.verification_mode=certificate
+      - xpack.security.transport.ssl.key=/usr/share/elasticsearch/config/transport/es-transport.key
+      - xpack.security.transport.ssl.certificate=/usr/share/elasticsearch/config/transport/es-transport.crt
+      - xpack.security.transport.ssl.certificate_authorities=/usr/share/elasticsearch/config/transport/ca.crt
+    # Leaving single-node mode turns Elasticsearch's start-up checks into hard
+    # errors; bootstrap.memory_lock=true needs this limit to pass.
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 65536, hard: 65536 }
+    volumes:
+      - *transport-volume
+
+  elasticsearch-cold:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION}
+    container_name: elasticsearch-cold
+    restart: unless-stopped
+    logging: *cold-logging
+    depends_on:
+      - elasticsearch
+    environment:
+      - node.name=elasticsearch-cold
+      # Data only, cold tier only: never master, never receives new logs.
+      - node.roles=data_cold
+      - discovery.seed_hosts=elasticsearch
+      - bootstrap.memory_lock=true
+      - ES_JAVA_OPTS=-Xms${ELASTIC_COLD_HEAP:-4g} -Xmx${ELASTIC_COLD_HEAP:-4g}
+
+      - xpack.security.enabled=true
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.verification_mode=certificate
+      - xpack.security.transport.ssl.key=/usr/share/elasticsearch/config/transport/es-transport.key
+      - xpack.security.transport.ssl.certificate=/usr/share/elasticsearch/config/transport/es-transport.crt
+      - xpack.security.transport.ssl.certificate_authorities=/usr/share/elasticsearch/config/transport/ca.crt
+      # Its HTTP port is not published; TLS anyway, same certificate.
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.http.ssl.key=/usr/share/elasticsearch/config/transport/es-transport.key
+      - xpack.security.http.ssl.certificate=/usr/share/elasticsearch/config/transport/es-transport.crt
+      - xpack.security.http.ssl.certificate_authorities=/usr/share/elasticsearch/config/transport/ca.crt
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 65536, hard: 65536 }
+    volumes:
+      - *transport-volume
+      # A sub-folder of the NAS mount, created by install.sh. If the NAS is not
+      # mounted the folder is missing and the container refuses to start,
+      # instead of silently writing old logs onto the local disk.
+      - type: bind
+        source: ${COLD_DATA_DIR:?COLD_DATA_DIR is not set in .env}/tlsoc-cold
+        target: /usr/share/elasticsearch/data
+        bind:
+          create_host_path: false

@@ -65,6 +65,8 @@ SEED_INDEX = "fosstlsoc-logs-_seed"
 DEFAULTS = {
     "LOG_RETENTION_DAYS": "180",        # CERT-In: rolling 180 days
     "WARM_AFTER_DAYS": "7",
+    "COLD_DATA_DIR": "",                # NAS mount; empty = no cold tier
+    "COLD_AFTER_DAYS": "7",
     "HIGH_VOLUME_SOURCES": "",
     "HIGH_VOLUME_RETENTION_DAYS": "30",
     "HEALTH_RETENTION_DAYS": "90",
@@ -100,7 +102,7 @@ def load_config(args):
             env[k] = os.environ[k]
     # blank values in .env fall back to the default
     for k, v in DEFAULTS.items():
-        if not env.get(k, "").strip() and k != "HIGH_VOLUME_SOURCES":
+        if not env.get(k, "").strip() and k not in ("HIGH_VOLUME_SOURCES", "COLD_DATA_DIR"):
             env[k] = v
 
     def days(name, minimum=1):
@@ -115,6 +117,8 @@ def load_config(args):
     cfg = {
         "retention": days("LOG_RETENTION_DAYS"),
         "warm_after": days("WARM_AFTER_DAYS"),
+        # 0 = no cold tier (COLD_DATA_DIR empty): everything stays on one node
+        "cold_after": days("COLD_AFTER_DAYS") if env.get("COLD_DATA_DIR", "").strip() else 0,
         "hv_retention": days("HIGH_VOLUME_RETENTION_DAYS"),
         "health_retention": days("HEALTH_RETENTION_DAYS"),
         "shards": days("INDEX_SHARDS"),
@@ -189,10 +193,19 @@ class ES:
 # --------------------------------------------------------------------------- #
 # policies and templates
 # --------------------------------------------------------------------------- #
-def logs_policy(retention, warm_after):
-    """hot -> warm (set priority, merge to one segment, best compression) -> delete."""
+def logs_policy(retention, warm_after, cold_after=0):
+    """hot -> warm (set priority, merge to one segment, best compression)
+    [-> cold (move to the NAS node)] -> delete.
+
+    With a cold tier the index is compacted first, while still on the fast
+    local disk, and only then copied to the NAS: the warm phase never starts
+    later than the cold phase, and ILM finishes one phase before the next."""
     phases = {"hot": {"min_age": "0ms",
                       "actions": {"set_priority": {"priority": 100}}}}
+    if not 0 < cold_after < retention:
+        cold_after = 0
+    if cold_after:
+        warm_after = min(warm_after, cold_after) if warm_after > 0 else cold_after
     if 0 < warm_after < retention:
         phases["warm"] = {
             "min_age": f"{warm_after}d",
@@ -202,6 +215,11 @@ def logs_policy(retention, warm_after):
                                "index_codec": "best_compression"},
             },
         }
+    if cold_after:
+        # No explicit allocation: ILM's built-in "migrate" step sends the index
+        # to the node with the data_cold role (elasticsearch-cold, on the NAS).
+        phases["cold"] = {"min_age": f"{cold_after}d",
+                          "actions": {"set_priority": {"priority": 0}}}
     phases["delete"] = {"min_age": f"{retention}d",
                         "actions": {"delete": {"delete_searchable_snapshot": True}}}
     return {"policy": {
@@ -209,6 +227,39 @@ def logs_policy(retention, warm_after):
                                  "elasticsearch/setup_storage.py - edit .env, "
                                  "not this policy)"},
         "phases": phases}}
+
+
+def shard_headroom(es, cfg):
+    """Daily per-source indices add up over a long retention. Warn before the
+    cluster reaches its shard limit and starts rejecting new daily indices."""
+    rows = es.get("/_cat/indices/fosstlsoc-logs-*?format=json&h=index")
+    sources = set()
+    for r in rows if isinstance(rows, list) else []:
+        m = re.fullmatch(r"fosstlsoc-logs-(.+)-\d{4}\.\d{2}\.\d{2}", r.get("index", ""))
+        if m:
+            sources.add(m.group(1))
+    if not sources:
+        return
+    projected = sum((cfg["hv_retention"] if s in cfg["hv_sources"] else cfg["retention"])
+                    * cfg["shards"] for s in sources)
+    settings = es.get("/_cluster/settings?include_defaults=true&flat_settings=true")
+    per_node = 1000
+    for scope in ("persistent", "transient", "defaults"):
+        value = (settings.get(scope) or {}).get("cluster.max_shards_per_node")
+        if value:
+            per_node = int(value)
+            break
+    data_nodes = max(es.get("/_cluster/health").get("number_of_data_nodes", 1), 1)
+    limit = per_node * data_nodes
+    if projected > 0.8 * limit:
+        print(f"[storage] WARNING: {len(sources)} sources at full retention need about "
+              f"{projected} shards; this cluster allows {limit} "
+              f"({per_node} per data node x {data_nodes}).")
+        print("    New daily indices are rejected at the limit. Raise it (give the "
+              "nodes more heap first), for example:")
+        print(f"      PUT _cluster/settings {{\"persistent\": "
+              f"{{\"cluster.max_shards_per_node\": {max(2000, int(projected * 1.5 / data_nodes))}}}}}")
+        print("    or shorten retention for chatty sources (HIGH_VOLUME_SOURCES).")
 
 
 def health_policy(retention):
@@ -335,11 +386,16 @@ def main():
 
     # ---- 1. ILM policies
     print("[storage] 1/5 ILM policies")
-    es.put(f"/_ilm/policy/{LOGS_POLICY}", logs_policy(cfg["retention"], cfg["warm_after"]))
-    print(f"    {LOGS_POLICY:24s} warm after {cfg['warm_after']}d, delete after {cfg['retention']}d")
+    es.put(f"/_ilm/policy/{LOGS_POLICY}",
+           logs_policy(cfg["retention"], cfg["warm_after"], cfg["cold_after"]))
+    print(f"    {LOGS_POLICY:24s} warm after {cfg['warm_after']}d, "
+          + (f"to the NAS (cold) after {cfg['cold_after']}d, "
+             if 0 < cfg["cold_after"] < cfg["retention"] else "")
+          + f"delete after {cfg['retention']}d")
     if cfg["hv_sources"]:
         es.put(f"/_ilm/policy/{HV_POLICY}",
-               logs_policy(cfg["hv_retention"], min(cfg["warm_after"], max(cfg["hv_retention"] // 2, 1))))
+               logs_policy(cfg["hv_retention"], min(cfg["warm_after"], max(cfg["hv_retention"] // 2, 1)),
+                           cfg["cold_after"]))
         print(f"    {HV_POLICY:24s} delete after {cfg['hv_retention']}d "
               f"for: {', '.join(cfg['hv_sources'])}")
     es.put(f"/_ilm/policy/{HEALTH_POLICY}", health_policy(cfg["health_retention"]))
@@ -442,6 +498,7 @@ def main():
         print("    skipped (--no-existing)")
     else:
         attach_existing(es, cfg, args.reassign)
+    shard_headroom(es, cfg)
     print("[storage] done")
 
 
