@@ -9,6 +9,16 @@ this repository adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Optional NAS cold tier for older logs.** Set `COLD_DATA_DIR` (a mounted NAS
+  directory) in `.env` and re-run `install.sh`: recent indices stay on the local
+  disk and indices older than `COLD_AFTER_DAYS` (default 7) move automatically
+  to a second Elasticsearch node, `elasticsearch-cold`, that stores its data on
+  the NAS. Everything stays searchable under `fosstlsoc-logs-*`. Off by default;
+  the stack stays single-node when `COLD_DATA_DIR` is empty. Adds
+  `docker-compose.cold.yml`, `certs/generate-transport-cert.sh` (node-to-node
+  TLS), a `cold` phase in the ILM policies, a shard-limit warning in
+  `setup_storage.py`, and a two-disk check in `retention_report.py`.
+  Guide: `docs/nas-cold-tier.md`.
 - **One Kafka topic per log source, connected by name.** Each source has one name
   used end to end: rsyslog tag → topic `tlsoc.logs.<source>` → the TLSOC Engine
   rule with `source: <source>` → index `fosstlsoc-logs-<source>-*`. Topics are
@@ -29,6 +39,8 @@ this repository adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Health collector: `es.disk_used_percent` is the fullest disk across all
+  Elasticsearch nodes (previously the last node read).
 - **`tlsoc-onboard.sh` no longer asks for a topic.** Each file goes to
   `tlsoc.logs.<source name>` (`dynaTopic`). Discovered files get the standard
   source names the engine has parsers for (`auth.log` → `auth`, `mail.log` →

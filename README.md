@@ -252,6 +252,7 @@ Options, the automatic retry job, and troubleshooting:
 | [Installation](docs/installation.md) | Prerequisites, install, passwords, upgrading, verification, troubleshooting |
 | [Dashboards and monitoring](docs/dashboards.md) | The SOC Overview dashboard, `dashboards.sh`, the health collector, automatic retry |
 | [Data retention and storage](docs/retention-and-storage.md) | Retention policy (CERT-In), sizing the disk, changing retention and templates |
+| [NAS cold tier](docs/nas-cold-tier.md) | Keep recent logs on local disk and older logs on a NAS: design, set-up, operations |
 | [Onboarding](docs/onboarding.md) | Automated and manual log-source onboarding (rsyslog + omkafka) |
 | [Log sources and Kafka topics](docs/sources-and-topics.md) | One name per source, the per-source topics, first setup / onboarding / new parser flows, partitions |
 | [Architecture](docs/architecture.md) | Services, TLS/certificates, ports, volumes, Logstash pipeline |
