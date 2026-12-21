@@ -100,6 +100,7 @@ if [ "$DRY_RUN" = true ]; then
   echo "[dry-run] Would perform:"
   [[ "$OLD_IP" != "$NEW_IP" ]] && echo "  - Update .env HOST_IP from $OLD_IP to $NEW_IP"
   [[ "$CERT_IP" != "$NEW_IP" ]] && echo "  - Regenerate TLS certificates with SAN IP $NEW_IP"
+  [ -f certs/es-transport/es-transport.crt ] && echo "  - Regenerate transport certificate (NAS cold tier)"
   echo "  - Restart the Docker stack (elasticsearch first, then all)"
   echo "  - Verify HTTPS connectivity"
   echo ""
@@ -133,6 +134,11 @@ if [[ "$CERT_IP" != "$NEW_IP" ]]; then
   ./certs/generate-certs.sh "$NEW_IP"
   find certs -type f -exec chmod 644 {} \; 2>/dev/null || true
   echo "[+] Certificates regenerated"
+  if [ -f certs/generate-transport-cert.sh ]; then
+    chmod +x certs/generate-transport-cert.sh
+    ./certs/generate-transport-cert.sh
+    echo "[+] Transport certificate regenerated (NAS cold tier)"
+  fi
 else
   echo "[+] Certificates already valid for $NEW_IP — skipping"
 fi
