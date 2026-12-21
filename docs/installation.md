@@ -70,8 +70,8 @@ At the end it prints the Kibana address and, on a fresh install, the generated
 `elastic` password (also stored in `.env`, readable only by root). There is **no
 manual password step**.
 
-To regenerate certificates later (for example after an IP change), run
-`./certs/generate-certs.sh <server-ip>` and restart the stack.
+If the server's static IP changes later (for example after a VM migration),
+run `sudo ./migrate-ip.sh` — see [Static IP change](#static-ip-change).
 
 > **Installing somewhere other than `/opt/TLSOCDockerDeploy`?** That works, but
 > note that
@@ -185,128 +185,70 @@ need a decision, in particular the new default log retention of 180 days
 | Cluster status yellow | A replica cannot be placed on a single node. Keep `INDEX_REPLICAS=0` and run `sudo ./dashboards.sh` (it also fixes existing indices) |
 | Indexing stops, "read-only" errors | The disk reached Elasticsearch's flood-stage watermark. See [Data retention and storage](retention-and-storage.md#when-the-disk-fills-up) |
 | Browser certificate warning | Expected: the stack uses a locally generated CA. Import `certs/ca/ca.crt` into your browser/OS trust store to remove it |
-| HTTPS unreachable after IP change | Certificates contain the old IP in SAN — see [Regenerating certificates after a static IP change](#regenerating-certificates-after-a-static-ip-change) below |
+| HTTPS broken or "Not secure" after IP change | Certificates contain the old IP — run `sudo ./migrate-ip.sh`; see [Static IP change](#static-ip-change) below |
 | Onboarded server's logs never arrive | Check connectivity to `:9094`, then `sudo journalctl -u rsyslog -f` on the source; see [onboarding.md](onboarding.md) |
 | Logstash indexes nothing | The engine output bind mount is empty — confirm TLSOC Engine writes to the directory mounted as `/parser_output` |
 | `elasticsearch` container restarts / OOM | Raise `ELASTIC_HEAP` in `.env` and ensure the VM has enough RAM |
 
 ---
 
-### Regenerating certificates after a static IP change
+### Static IP change
 
 When the host gets a new static IP (for example after a VM migration), Docker
-containers stay healthy but **HTTPS access breaks**: browsers and API calls
-reject the certificate because the old IP is baked into every service
-certificate's Subject Alternative Name (SAN). Kibana, Elasticsearch, and Kafka's
-external listener all become unreachable over TLS until the certificates are
-regenerated with the new IP.
+containers stay healthy but the browser shows **"Not secure"** and strict TLS
+clients fail, because the old IP is baked into every service certificate's
+Subject Alternative Name (SAN). Kafka also advertises the old IP to producers.
 
-#### Symptoms
-
-- `docker ps` shows all containers as **healthy / Up**, yet Kibana Web UI is
-  unreachable over HTTPS.
-- `curl -sk https://localhost:5601` returns an HTTP redirect, but
-  `curl --cacert certs/ca/ca.crt https://localhost:5601` **fails** with an SSL
-  error (the SAN does not match).
-- Inspecting any service certificate confirms the old IP:
+#### How to tell
 
 ```bash
-openssl x509 -in /opt/TLSOCDockerDeploy/certs/kibana/kibana.crt \
-  -noout -ext subjectAltName
-# shows: IP Address:<OLD_IP>
-```
-
-#### Step 1 — Confirm the mismatch
-
-```bash
-# Check the current host IP
+# Compare the host IP to what the certificate says
 ip -4 addr show | grep "inet " | grep -v 127.0.0
-
-# Check the IP inside the certificates (repeat for elasticsearch, logstash)
 openssl x509 -in /opt/TLSOCDockerDeploy/certs/kibana/kibana.crt \
   -noout -ext subjectAltName
-
-# Check the IP stored in .env
 grep HOST_IP /opt/TLSOCDockerDeploy/.env
 ```
 
-If the host IP differs from the IP in the certs and in `.env`, proceed.
+If the host IP differs from the cert SAN or `.env`, run the migration script.
 
-#### Step 2 — Update `.env`
-
-```bash
-cd /opt/TLSOCDockerDeploy
-
-# Replace the old IP with the new one
-sudo sed -i 's/^HOST_IP=.*/HOST_IP=<NEW_IP>/' .env
-
-# Verify
-grep HOST_IP .env
-```
-
-Replace `<NEW_IP>` with the actual new server IP address.
-
-#### Step 3 — Regenerate the TLS certificates
+#### Fix — one command
 
 ```bash
 cd /opt/TLSOCDockerDeploy
-
-sudo ./certs/generate-certs.sh <NEW_IP>
+sudo ./migrate-ip.sh
 ```
 
-This regenerates the CA and all service certificates (Elasticsearch, Kibana,
-Logstash) with the new IP in the SAN field.
+The script auto-detects the new IP and handles everything:
 
-#### Step 4 — Restart the stack
+1. Updates `HOST_IP` in `.env`
+2. Regenerates TLS certificates (CA + all service certs) with the new IP
+3. Restarts the stack in the correct order (Elasticsearch first)
+4. Waits for each service to become healthy
+5. Verifies HTTPS and certificate SAN
+
+To use a specific IP instead of auto-detection:
 
 ```bash
-cd /opt/TLSOCDockerDeploy
-
-sudo docker compose down
-sudo docker compose up -d
+sudo ./migrate-ip.sh 10.0.0.5
 ```
 
-Wait about a minute for Elasticsearch to initialise, then verify:
+Preview what would change without touching anything:
 
 ```bash
-# Elasticsearch should return a JSON banner (HTTP 401 is fine, it means TLS works)
-curl -sk https://localhost:9200
-
-# Kibana should be reachable
-curl -sk -o /dev/null -w "HTTP %{http_code}\n" https://localhost:5601
-
-# Verify the new IP is in the certificate SAN
-openssl x509 -in /opt/TLSOCDockerDeploy/certs/kibana/kibana.crt \
-  -noout -ext subjectAltName
-# should now show: IP Address:<NEW_IP>
+sudo ./migrate-ip.sh --dry-run
 ```
 
-#### Step 5 — Verify browser access
+#### After the script finishes
 
-Open `https://<NEW_IP>:5601/` in a browser and log in with the `elastic`
-password from `.env`. The browser will still show a certificate warning (the CA
-is self-signed); this is normal unless you have imported `certs/ca/ca.crt` into
-your trust store.
+- **Onboarded log sources** still point their rsyslog to the old IP. On each
+  source server, update the target:
 
-#### Step 6 — Update onboarded log sources (if any)
+  ```bash
+  sudo sed -i 's/<OLD_IP>/<NEW_IP>/g' /etc/rsyslog.d/60-tlsoc.conf
+  sudo systemctl restart rsyslog
+  ```
 
-If log sources were onboarded with `tlsoc-onboard.sh`, they forward to the old
-IP via rsyslog. On **each onboarded server**, update the TLSOC target address:
-
-```bash
-# On each onboarded source server:
-sudo sed -i 's/<OLD_IP>/<NEW_IP>/g' /etc/rsyslog.d/60-tlsoc.conf
-sudo systemctl restart rsyslog
-
-# Confirm delivery
-logger -t tlsoc-test "IP migration test"
-```
-
-#### Notes
-
-- The `generate-certs.sh` script regenerates the CA as well, so if
-  `certs/ca/ca.crt` was imported into any browser or OS trust store, re-import
-  the new one.
+- If `certs/ca/ca.crt` was imported into any browser or OS trust store,
+  re-import the new one (the CA is regenerated).
 - Existing data in Elasticsearch and Kafka is not affected — only the TLS
   transport layer is refreshed.
-- If your stack uses a firewall allowlist tied to the old IP, update that too.
