@@ -4,6 +4,7 @@
 # TLS generated certs (runtime only)
 certs/**/*
 !certs/generate-certs.sh
+!certs/generate-transport-cert.sh
 
 # Docker data
 esdata

@@ -92,6 +92,64 @@ else
   ./certs/generate-certs.sh "$HOST_IP"
 fi
 
+# ---- Optional NAS / cold tier (COLD_DATA_DIR in .env) ----
+# A second Elasticsearch node keeps indices older than COLD_AFTER_DAYS on a
+# mounted NAS directory. See docs/retention-and-storage.md.
+COLD_DATA_DIR=$(get_env COLD_DATA_DIR)
+COLD_DATA_DIR=${COLD_DATA_DIR%/}
+if [[ -n "$COLD_DATA_DIR" ]]; then
+  echo "[+] NAS / cold tier enabled: $COLD_DATA_DIR"
+  # Never fall back to the local disk: the directory must be a mounted
+  # filesystem of its own (set COLD_ALLOW_UNMOUNTED=yes only for a lab test).
+  if ! mountpoint -q "$COLD_DATA_DIR" && [[ "$(get_env COLD_ALLOW_UNMOUNTED)" != yes ]]; then
+    echo "[!] $COLD_DATA_DIR is not a mounted filesystem."
+    echo "    Mount the NAS there first (and add it to /etc/fstab), then re-run."
+    exit 1
+  fi
+  # A multi-node cluster enforces this kernel setting at start-up.
+  if [[ "$(sysctl -n vm.max_map_count)" -lt 262144 ]]; then
+    if [[ $EUID -eq 0 ]]; then
+      sysctl -qw vm.max_map_count=262144
+      echo "vm.max_map_count=262144" > /etc/sysctl.d/99-tlsoc-elasticsearch.conf
+      echo "[+] Set vm.max_map_count=262144"
+    else
+      echo "[!] vm.max_map_count is too low for a two-node cluster. Run:"
+      echo "      sudo sysctl -w vm.max_map_count=262144"
+      echo "      echo vm.max_map_count=262144 | sudo tee /etc/sysctl.d/99-tlsoc-elasticsearch.conf"
+      exit 1
+    fi
+  fi
+  # Elasticsearch runs as uid 1000 inside the container and must own its folder.
+  COLD_ES_DIR="$COLD_DATA_DIR/tlsoc-cold"
+  if [ ! -d "$COLD_ES_DIR" ]; then
+    mkdir -p "$COLD_ES_DIR" 2>/dev/null || sudo mkdir -p "$COLD_ES_DIR"
+  fi
+  if [[ "$(stat -c %u "$COLD_ES_DIR")" != 1000 ]]; then
+    chown 1000:0 "$COLD_ES_DIR" 2>/dev/null || sudo chown 1000:0 "$COLD_ES_DIR" || true
+  fi
+  if ! docker run --rm --user 1000:0 --entrypoint sh -v "$COLD_ES_DIR:/d" \
+         "docker.elastic.co/elasticsearch/elasticsearch:$(get_env ELASTIC_VERSION)" \
+         -c 'touch /d/.tlsoc-write-test && rm /d/.tlsoc-write-test' >/dev/null 2>&1; then
+    echo "[!] Elasticsearch (uid 1000) cannot write to $COLD_ES_DIR."
+    echo "    On the NAS, give uid 1000 write access to that folder (NFS: check the"
+    echo "    export options, for example root_squash / all_squash), then re-run."
+    exit 1
+  fi
+  if [ ! -f certs/es-transport/es-transport.crt ] \
+     || ! openssl verify -CAfile certs/ca/ca.crt certs/es-transport/es-transport.crt >/dev/null 2>&1 \
+     || ! openssl x509 -in certs/es-transport/es-transport.crt -noout -checkend 2592000 >/dev/null 2>&1; then
+    chmod +x certs/generate-transport-cert.sh
+    ./certs/generate-transport-cert.sh
+  fi
+  set_env COMPOSE_FILE "docker-compose.yml:docker-compose.cold.yml"
+elif grep -q '^COMPOSE_FILE=.*docker-compose.cold.yml' .env; then
+  echo "[!] COLD_DATA_DIR is empty but the cold node is still part of the stack"
+  echo "    (COMPOSE_FILE in .env). Indices stored on the NAS would become"
+  echo "    unavailable. Set COLD_DATA_DIR again, or follow 'Turning it off' in"
+  echo "    docs/retention-and-storage.md before removing COMPOSE_FILE."
+  exit 1
+fi
+
 # ---- Permissions fix (Kibana TLS issue) ----
 find certs -type f -exec chmod 644 {} \; 2>/dev/null || true
 
