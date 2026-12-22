@@ -132,13 +132,16 @@ if [[ "$CERT_IP" != "$NEW_IP" ]]; then
   echo "[+] Regenerating TLS certificates for $NEW_IP"
   chmod +x certs/generate-certs.sh
   ./certs/generate-certs.sh "$NEW_IP"
-  find certs -type f -exec chmod 644 {} \; 2>/dev/null || true
   echo "[+] Certificates regenerated"
-  if [ -f certs/generate-transport-cert.sh ]; then
+  # Only when the NAS cold tier is set up (same test as the dry run above).
+  if [ -f certs/es-transport/es-transport.crt ]; then
     chmod +x certs/generate-transport-cert.sh
     ./certs/generate-transport-cert.sh
     echo "[+] Transport certificate regenerated (NAS cold tier)"
   fi
+  # Must come after every key has been written: the generators leave keys at
+  # mode 600 owned by root, which the containers (uid 1000) cannot read.
+  find certs -type f -exec chmod 644 {} \; 2>/dev/null || true
 else
   echo "[+] Certificates already valid for $NEW_IP — skipping"
 fi
